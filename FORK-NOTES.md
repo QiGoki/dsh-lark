@@ -1,0 +1,30 @@
+# fnOS / dsh 0.2.x 兼容分支（fnos-0.2.2-compat）
+
+这是 [sugarforever/dsh-lark](https://github.com/sugarforever/dsh-lark) 的 fork，目标是让插件在
+**DeepSeek Harness 0.2.x**（本机为 `0.2.2-rc.5`）上继续可用。
+
+上游 0.2.6 只声明支持 dsh `^0.1.0-rc.7 || ^0.1.2-rc.1`，且 dsh 0.2 移除了
+`settings.register()`，所以原包会被兼容性检查禁用，或启动即报
+`TypeError: settings.register is not a function`。
+
+## 本分支相对上游的改动
+
+| 文件 | 改动 | 原因 |
+|---|---|---|
+| `package.json` | 增加 `engines.dsh` 范围；放宽 dsh peer 范围；删除 `dsh.client` | 兼容门以 `engines.dsh` 为准；客户端模块基于 0.1.x API，在 0.2.x 只会停在 waiting for activation |
+| `src/index.ts` | `settings.register(...)` → 只读 `{ get: () => rawConfig, watch: noop }` | 0.2.x 以 profile patch 的 entry config 作为设置来源 |
+| `src/channel.ts` | 收到消息先加 `Typing` 表情，回复后移除 | 恢复「正在处理」反馈（需 `im:message.reaction` 权限） |
+| `src/harness.ts` | `create()` 遇到 `already exists` 时回退 `resume()` | 会话在磁盘上但 `sessionPersistence.list()` 未列出时，避免整条消息失败 |
+
+## 已知限制
+
+- 插件的自定义设置页不再可用（依赖已移除的 `settings.mutate()`）。配置请直接改 profile 的
+  `cordis.patch.yml` 中 `lark-channel` 条目，保存后 HMR 自动重载。
+- 未改 `client/` 源码；如需网页设置页，需按 0.2.x 的 client API 重写。
+
+## 构建
+
+```sh
+npm install
+npm run build   # 产出 lib/ 与 client/
+```

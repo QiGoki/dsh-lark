@@ -115,14 +115,27 @@ export class HarnessConversationService {
       await this.deps.agentPresets.mount(agentCtx, agentPreset)
     }
     const persisted = (await this.deps.sessionPersistence.list()).some(item => item.id === sessionId)
-    const handle = persisted
-      ? await this.deps.agents.resume({ resumeSessionId: sessionId, agentOptions: selection, setup })
-      : await this.deps.agents.create({
-        sessionId,
-        meta: { cwd, agentPreset },
-        agentOptions: selection,
-        setup,
-      })
+    const resume = () => this.deps.agents.resume({ resumeSessionId: sessionId, agentOptions: selection, setup })
+    let handle
+    if (persisted) {
+      handle = await resume()
+    } else {
+      try {
+        handle = await this.deps.agents.create({
+          sessionId,
+          meta: { cwd, agentPreset },
+          agentOptions: selection,
+          setup,
+        })
+      } catch (createError: unknown) {
+        // fnosConflictResume: the session can exist on disk without being surfaced by
+        // sessionPersistence.list(); resume it instead of failing the whole message.
+        const message = createError instanceof Error ? createError.message : String(createError)
+        if (!message.includes('already exists')) throw createError
+        console.warn(`dsh-lark: ${sessionId} exists on disk but was not listed; resuming`)
+        handle = await resume()
+      }
+    }
     try {
       await workspace?.attachSession(sessionId)
     } catch (error: unknown) {

@@ -41,11 +41,12 @@ export async function apply(ctx: Context, rawConfig: PluginConfig): Promise<void
   }
 
   const namespace = LARK_SETTINGS_NAMESPACE as SettingsNamespace
-  const settingsScope = settings.register(
-    namespace,
-    ConfigSchema,
-    { base: rawConfig, applies: 'live' },
-  )
+  // fnos022-compat: dsh 0.2.x removed settings.register(); the profile-patch entry config
+  // (rawConfig) is now the single source of truth. Config edits reload the profile via HMR.
+  const settingsScope = {
+    get: (): PluginConfig => rawConfig,
+    watch: (_listener: () => unknown): (() => void) => () => {},
+  }
   const currentSettings = (): SettingsConfig => resolveSettingsConfig(settingsScope.get())
   let apiUpdateDepth = 0
 

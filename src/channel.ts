@@ -46,6 +46,13 @@ export async function startChannel(
   const unsubscribers = [
     channel.on('message', async (message: NormalizedMessage) => {
       const replyInThread = message.threadId !== undefined
+      // fnosTypingReaction: acknowledge with a Typing emoji before the turn runs.
+      let typingReactionId: string | undefined
+      try {
+        typingReactionId = await channel.addReaction(message.messageId, 'Typing')
+      } catch (reactionError: unknown) {
+        logger.warn(`dsh-lark: typing reaction failed: ${reactionError instanceof Error ? reactionError.message : String(reactionError)}`)
+      }
       try {
         const text = await bridge.reply(message)
         await channel.send(message.chatId, { markdown: text }, {
@@ -60,6 +67,12 @@ export async function startChannel(
         }).catch((sendError: unknown) => {
           logError(`dsh-lark: fallback reply failed: ${sendError instanceof Error ? sendError.message : String(sendError)}`)
         })
+      } finally {
+        if (typingReactionId !== undefined) {
+          await channel.removeReaction(message.messageId, typingReactionId).catch((reactionError: unknown) => {
+            logger.warn(`dsh-lark: typing reaction cleanup failed: ${reactionError instanceof Error ? reactionError.message : String(reactionError)}`)
+          })
+        }
       }
     }),
     channel.on('reconnecting', () => { logger.warn('dsh-lark: WebSocket reconnecting') }),
