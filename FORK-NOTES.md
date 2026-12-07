@@ -1,5 +1,12 @@
 # fnOS / dsh 0.2.x 兼容分支（fnos-0.2.2-compat）
 
+> **功能新增（2026-12-07 晚）**：按群「必须 @ 才回复」已并入本分支。
+> 实现：`src/group-policy.ts`（数据文件 `$DSH_HOME/lark-patch/mention-only-groups.json`，
+> 每条消息按 mtime 读取，改完即生效、无需重启）＋ `src/channel.ts` 的
+> `mentionOnlyChats`（配置兼容）+ 过滤；工具有 `scripts/mention-only.mjs`，
+> 技能在 `skills/lark-group-mention/SKILL.md`，说明在 `docs/per-group-mention.md`。
+> 注意：`requireMention` 必须保持 `false`，否则所有群都要求 @。
+
 这是 [sugarforever/dsh-lark](https://github.com/sugarforever/dsh-lark) 的 fork，目标是让插件在
 **DeepSeek Harness 0.2.x**（本机为 `0.2.2-rc.5`）上继续可用。
 

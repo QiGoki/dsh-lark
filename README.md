@@ -11,6 +11,21 @@
 - 回复会关联原始消息，并保留在原来的话题线程中。
 - 可以通过白名单限制群聊和单聊用户。
 - 可以沿用 Harness 默认模型，也可以为飞书渠道指定模型。
+- 可选：**按群「必须 @ 才回复」**——同一个机器人，指定群只回应 @，其它群/私聊照旧（改数据文件即生效，无需重启）。见 [docs/per-group-mention.md](docs/per-group-mention.md) 与技能 [skills/lark-group-mention](skills/lark-group-mention/SKILL.md)。
+
+## 按群「必须 @ 才回复」（fnos 分支新增）
+
+```sh
+# 查看 / 增加 / 移除（数据文件，下一条消息即生效，不需要重启 dsh 或重载插件）
+node scripts/mention-only.mjs list
+node scripts/mention-only.mjs add    oc_xxxxxxxx
+node scripts/mention-only.mjs remove oc_xxxxxxxx
+```
+
+- 数据文件：`$DSH_HOME/lark-patch/mention-only-groups.json`（JSON 数组，UTF-8、无 BOM）
+- 语义：列表内**群聊**在未被 @ 时被忽略；私聊与未列出的群不受影响
+- 前提：`cordis.patch.yml` 的 `requireMention` 保持 `false`（全局开关，别当成本功能的开关）
+- 细节、取群 id 的方法与排错：见 [docs/per-group-mention.md](docs/per-group-mention.md)
 
 ## 运行要求
 

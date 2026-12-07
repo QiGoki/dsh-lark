@@ -15,6 +15,8 @@ export interface Config {
   appSecretRef?: string
   domain?: DomainName
   requireMention?: boolean
+  /** Chat ids that stay @-only even when `requireMention` is false. */
+  mentionOnlyChats?: string[]
   dmMode?: DirectMessageMode
   groupAllowlist?: string[]
   dmAllowlist?: string[]
@@ -26,8 +28,8 @@ export interface Config {
 }
 
 export interface SettingsConfig extends Required<Pick<Config,
-  'appId' | 'appSecretRef' | 'domain' | 'requireMention' | 'dmMode' | 'groupAllowlist' |
-  'dmAllowlist' | 'errorMessage'>> {
+  'appId' | 'appSecretRef' | 'domain' | 'requireMention' | 'mentionOnlyChats' | 'dmMode' |
+  'groupAllowlist' | 'dmAllowlist' | 'errorMessage'>> {
   appSecret?: string
   provider?: string
   model?: string
@@ -46,6 +48,7 @@ export const ConfigSchema: z<Config> = z.object({
   appSecretRef: z.string().role('credential-ref').default(LARK_APP_SECRET_REF).description('Harness credential reference for the application secret'),
   domain: z.union(['feishu', 'lark']).default('feishu'),
   requireMention: z.boolean().default(true),
+  mentionOnlyChats: z.array(z.string()).default([]),
   dmMode: z.union(['open', 'allowlist', 'disabled']).default('open'),
   groupAllowlist: z.array(z.string()).default([]),
   dmAllowlist: z.array(z.string()).default([]),
@@ -66,6 +69,7 @@ export function resolveSettingsConfig(config: Config): SettingsConfig {
     appSecretRef,
     domain: config.domain ?? 'feishu',
     requireMention: config.requireMention ?? true,
+    mentionOnlyChats: config.mentionOnlyChats ?? [],
     dmMode: config.dmMode ?? 'open',
     groupAllowlist: config.groupAllowlist ?? [],
     dmAllowlist: config.dmAllowlist ?? [],

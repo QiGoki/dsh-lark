@@ -29,7 +29,7 @@ export interface ApplyResult {
 }
 
 const SETTINGS_KEYS = new Set([
-  'appId', 'domain', 'requireMention', 'dmMode', 'groupAllowlist', 'dmAllowlist',
+  'appId', 'domain', 'requireMention', 'mentionOnlyChats', 'dmMode', 'groupAllowlist', 'dmAllowlist',
   'provider', 'model', 'workspace', 'agentPreset', 'errorMessage', 'appSecret', 'expectedRevision',
 ])
 

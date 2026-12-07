@@ -7,6 +7,7 @@ import type { LarkChannel, LarkChannelOptions, NormalizedMessage } from '@larksu
 import type { RuntimeConfig } from './config.ts'
 import type { HarnessConversationService } from './harness.ts'
 import { handleCardAction } from './questions.ts'
+import { isMentionOnlyGroup } from './group-policy.ts'
 
 export type ChannelFactory = (options: LarkChannelOptions) => LarkChannel
 export interface PluginLogger {
@@ -77,6 +78,31 @@ export function rememberChat(chatId: string): void {
   }
 }
 
+/**
+ * fnosMentionOnly: record the routing facts of the latest inbound message. The
+ * @-only override is per chat, so whether a chat is a group and whether the bot
+ * was mentioned must stay auditable from outside the process.
+ */
+export function rememberInbound(
+  message: Pick<NormalizedMessage, 'chatId' | 'chatType' | 'mentionedBot'>,
+  ignored: boolean,
+): void {
+  try {
+    const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+    const dir = join(home, 'lark-patch')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'last-inbound.json'), JSON.stringify({
+      chatId: message.chatId,
+      chatType: message.chatType,
+      mentionedBot: message.mentionedBot,
+      ignored,
+      at: Date.now(),
+    }))
+  } catch (error: unknown) {
+    console.warn(`dsh-lark: could not remember inbound message: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
 export async function startChannel(
   config: Omit<RuntimeConfig, 'appSecretRef'>,
   bridge: Pick<HarnessConversationService, 'reply' | 'dispose' | 'attachChannel'>,
@@ -117,9 +143,25 @@ export async function startChannel(
 
   bridge.attachChannel(channel)
 
+  // fnosMentionOnly: per-chat @-only override. Two sources, both optional:
+  //   - config.mentionOnlyChats (static, needs a reload when edited)
+  //   - $DSH_HOME/lark-patch/mention-only-groups.json (data file, read per message
+  //     with an mtime cache, so adding a chat needs NO restart and NO reload)
+  // The channel policy itself stays open for every other chat, so only these
+  // groups are quiet unless the bot is mentioned; DMs are always unaffected.
+  const mentionOnlyChats = new Set(config.mentionOnlyChats)
+
   const unsubscribers = [
     channel.on('cardAction', (event) => handleCardAction(event)),
     channel.on('message', async (message: NormalizedMessage) => {
+      const mentionOnly = message.chatType === 'group' &&
+        (mentionOnlyChats.has(message.chatId) || isMentionOnlyGroup(message.chatId))
+      const ignored = mentionOnly && !message.mentionedBot
+      rememberInbound(message, ignored)
+      if (ignored) {
+        logger.info(`dsh-lark: mention-only chat ${message.chatId}: ignored a message without an @ to the bot`)
+        return
+      }
       const replyInThread = message.threadId !== undefined
       rememberChat(message.chatId)
       // fnosTypingReaction: acknowledge with a Typing emoji before the turn runs.
