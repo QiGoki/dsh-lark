@@ -3,6 +3,8 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { conversationKey, summarizeTurn, toSessionId } from './conversation.ts'
 import type { ConversationMessage } from './conversation.ts'
 import type { DomainName } from './config.ts'
+import { attachQuestionBridge } from './questions.ts'
+import type { QuestionTarget } from './questions.ts'
 
 interface AgentLike {
   session: { id: unknown; seq: number } & (
@@ -46,6 +48,60 @@ export interface AttachmentStoreLike {
 /** Structural view of the Lark channel slice used for inbound media downloads. */
 export interface InboundResourceChannel {
   downloadResource(fileKey: string, type: 'image' | 'file'): Promise<Buffer>
+  /** Raw generated client, needed for the message-resource endpoint. */
+  rawClient?: unknown
+}
+
+/**
+ * Read whatever a Lark download endpoint returned into a Buffer: the generated
+ * stream endpoints answer with a { getReadableStream } wrapper, older ones with
+ * a Buffer or a { data } envelope.
+ */
+async function streamResultToBuffer(result: unknown): Promise<Buffer> {
+  if (Buffer.isBuffer(result)) return result
+  if (result instanceof Uint8Array) return Buffer.from(result)
+  if (result !== null && typeof result === 'object') {
+    const wrapper = result as { getReadableStream?: () => AsyncIterable<unknown>; data?: unknown }
+    if (typeof wrapper.getReadableStream === 'function') {
+      const chunks: Buffer[] = []
+      for await (const chunk of wrapper.getReadableStream()) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array))
+      }
+      return Buffer.concat(chunks)
+    }
+    if (Buffer.isBuffer(wrapper.data)) return wrapper.data
+    if (wrapper.data instanceof Uint8Array) return Buffer.from(wrapper.data)
+  }
+  throw new Error('unexpected image download response')
+}
+
+/**
+ * Download one image attached to an inbound message. Feishu only serves message
+ * images through the message-resource endpoint (im.v1.image.get serves only
+ * images this app uploaded, and answers 400/234001 otherwise), so prefer it and
+ * keep the plain endpoint as a fallback.
+ */
+async function downloadInboundImage(
+  channel: InboundResourceChannel,
+  messageId: string | undefined,
+  fileKey: string,
+): Promise<Buffer> {
+  const raw = channel.rawClient as { im?: { v1?: { messageResource?: { get?: unknown } } } } | undefined
+  const messageResource = raw?.im?.v1?.messageResource
+  if (messageId !== undefined && messageResource !== undefined && typeof messageResource.get === 'function') {
+    const result = await (messageResource.get as (payload: unknown) => Promise<unknown>)({
+      path: { message_id: messageId, file_key: fileKey },
+      params: { type: 'image' },
+    })
+    return await streamResultToBuffer(result)
+  }
+  return await channel.downloadResource(fileKey, 'image')
+}
+
+/** Structural view of the channel slice used to place and rewrite question cards. */
+export interface QuestionCardChannel {
+  send(chatId: string, input: { card: object }, opts?: { replyInThread?: boolean }): Promise<{ messageId?: string }>
+  updateCard(messageId: string, card: object): Promise<unknown>
 }
 
 /** One media descriptor the Lark channel attached to an inbound message. */
@@ -85,6 +141,11 @@ export interface HarnessDependencies {
   }
   /** Optional attachment store or lazy lookup; absent keeps replies text-only. */
   attachments?: AttachmentStoreLike | (() => AttachmentStoreLike | undefined)
+  /**
+   * Plugin root context. Used as the ask_user waterfall target when the agent
+   * object exposes no context of its own.
+   */
+  rootCtx?: unknown
 }
 
 export interface HarnessBridgeConfig {
@@ -97,6 +158,7 @@ export interface HarnessBridgeConfig {
 
 export interface InboundMessage extends ConversationMessage {
   content: string
+  messageId?: string
   /** Media descriptors the Lark channel extracted from the message. */
   resources?: readonly InboundResource[]
 }
@@ -115,14 +177,30 @@ function resolveAttachments(
   return typeof root === 'function' ? root() : root
 }
 
+/** The ctx slice the question bridge needs. */
+function questionTargetOf(candidate: unknown): QuestionTarget | undefined {
+  const ctx = candidate as { on?: unknown } | undefined
+  if (ctx === undefined || typeof ctx.on !== 'function') return undefined
+  return ctx as QuestionTarget
+}
+
 export class HarnessConversationService {
   private readonly handles = new Map<string, Promise<AgentHandleLike>>()
+  /**
+   * Per-conversation serialization: the channel-level chat queue stays off so
+   * card callbacks are never queued behind the turn waiting for its answer.
+   */
+  private readonly chains = new Map<string, Promise<unknown>>()
+  /** Last chat each conversation spoke in, needed to place question cards. */
+  private readonly chats = new Map<string, { chatId: string; replyInThread: boolean }>()
+  private readonly questionBridges = new WeakMap<AgentLike, () => void>()
+  private readonly questionDisposers = new Set<() => void>()
   /** Set once the Lark channel exists; without it replies stay text-only. */
-  private channel?: InboundResourceChannel
+  private channel?: InboundResourceChannel & Partial<QuestionCardChannel>
 
   constructor(private readonly deps: HarnessDependencies, private readonly config: HarnessBridgeConfig) {}
 
-  attachChannel(channel: InboundResourceChannel): void {
+  attachChannel(channel: InboundResourceChannel & Partial<QuestionCardChannel>): void {
     this.channel = channel
   }
 
@@ -132,7 +210,7 @@ export class HarnessConversationService {
    * the bytes land in the same `$DSH_HOME/attachments` store as web-dropped
    * images. Any failure downgrades to the text placeholder the channel made.
    */
-  private async buildPromptContent(message: InboundMessage, agent: AgentLike): Promise<readonly unknown[]> {
+  private async buildPromptContent(message: InboundMessage, agent: AgentLike): Promise<unknown[]> {
     const fallback = [{ type: 'text', text: message.content }]
     const attachments = resolveAttachments(this.deps, agent)
     const channel = this.channel
@@ -143,7 +221,7 @@ export class HarnessConversationService {
     const parts: unknown[] = []
     for (const resource of imageResources) {
       try {
-        const bytes = await channel.downloadResource(resource.fileKey, 'image')
+        const bytes = await downloadInboundImage(channel, message.messageId, resource.fileKey)
         const mediaType = sniffImageMediaType(bytes)
         if (mediaType === undefined) {
           console.warn(`dsh-lark: unsupported inbound image bytes (${resource.fileKey}); keeping placeholder text`)
@@ -167,12 +245,22 @@ export class HarnessConversationService {
 
   async reply(message: InboundMessage): Promise<string> {
     const key = conversationKey(message)
+    this.chats.set(key, { chatId: message.chatId, replyInThread: message.threadId !== undefined })
+    const previous = this.chains.get(key) ?? Promise.resolve()
+    const current = previous.then(() => this.replyOnce(key, message), () => this.replyOnce(key, message))
+    this.chains.set(key, current.then(() => undefined, () => undefined))
+    return await current
+  }
+
+  private async replyOnce(key: string, message: InboundMessage): Promise<string> {
     const handle = await this.getOrCreate(key)
     const agent = handle.agent
     await agent.whenIdle()
     const firstSeq = agent.session.seq
     agent.followup(createUserMessage({
-      content: await this.buildPromptContent(message, agent),
+      // Content blocks are built structurally (text + image refs); the block union
+      // lives in dsh-llm, so cast at this single boundary.
+      content: (await this.buildPromptContent(message, agent)) as Parameters<typeof createUserMessage>[0]['content'],
       source: { kind: 'user' },
     }))
     await agent.whenIdle()
@@ -182,7 +270,42 @@ export class HarnessConversationService {
     return result.text
   }
 
+  /**
+   * Route this agent's ask_user_question calls to Feishu cards. One bridge per
+   * agent object (each resume hands out a new one).
+   */
+  private attachQuestions(agent: AgentLike, key: string): void {
+    const channel = this.channel
+    if (channel === undefined || agent === undefined) return
+    if (channel.send === undefined || channel.updateCard === undefined) return
+    if (this.questionBridges.has(agent)) return
+    const target = questionTargetOf(agent.ctx) ?? questionTargetOf(this.deps.rootCtx)
+    if (target === undefined) {
+      console.warn('dsh-lark: no context available for ask_user bridging')
+      return
+    }
+    const cardChannel = channel as QuestionCardChannel
+    const dispose = attachQuestionBridge(target, {
+      agent,
+      sendCard: async (card) => {
+        const chat = this.chats.get(key)
+        if (chat === undefined) throw new Error('no chat recorded for this conversation yet')
+        const sent = await cardChannel.send(chat.chatId, { card }, chat.replyInThread ? { replyInThread: true } : {})
+        return sent?.messageId
+      },
+      updateCard: (messageId, card) => cardChannel.updateCard(messageId, card),
+    })
+    this.questionBridges.set(agent, dispose)
+    this.questionDisposers.add(dispose)
+  }
+
   async dispose(): Promise<void> {
+    for (const disposeQuestions of this.questionDisposers) {
+      try {
+        disposeQuestions()
+      } catch { /* ignore */ }
+    }
+    this.questionDisposers.clear()
     const handles = await Promise.allSettled(this.handles.values())
     await Promise.all(handles.flatMap(result => result.status === 'fulfilled' ? [result.value.dispose()] : []))
     this.handles.clear()
@@ -203,6 +326,7 @@ export class HarnessConversationService {
     const sessionId = toSessionId(this.config.domain, key)
     const liveAgent = this.deps.agents.get(sessionId)
     if (liveAgent !== undefined) {
+      this.attachQuestions(liveAgent, key)
       return { agent: liveAgent, dispose: async () => undefined }
     }
     const fallback = this.deps.selection()
@@ -247,6 +371,7 @@ export class HarnessConversationService {
       await handle.dispose()
       throw error
     }
+    this.attachQuestions(handle.agent, key)
     return handle
   }
 }

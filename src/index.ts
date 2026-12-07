@@ -68,6 +68,8 @@ export async function apply(ctx: Context, rawConfig: PluginConfig): Promise<void
         attachments: () => (ctx as { get(name: string): unknown }).get('attachments') as
           | import('./harness.ts').AttachmentStoreLike
           | undefined,
+        // ask_user bridge falls back to this ctx when the agent exposes none.
+        rootCtx: ctx,
       }, config)
       return startChannel(config, bridge, createLarkChannel, ctx.logger, console)
     },

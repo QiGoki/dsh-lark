@@ -1,10 +1,12 @@
-import { readFileSync, statSync } from 'node:fs'
-import { extname, isAbsolute } from 'node:path'
+import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { extname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Domain, LoggerLevel, createLarkChannel } from '@larksuiteoapi/node-sdk'
 import type { LarkChannel, LarkChannelOptions, NormalizedMessage } from '@larksuiteoapi/node-sdk'
 import type { RuntimeConfig } from './config.ts'
 import type { HarnessConversationService } from './harness.ts'
+import { handleCardAction } from './questions.ts'
 
 export type ChannelFactory = (options: LarkChannelOptions) => LarkChannel
 export interface PluginLogger {
@@ -60,6 +62,21 @@ function normalizeLocalImagePath(raw: string): string | undefined {
   return candidate
 }
 
+/**
+ * Remember the chat of the latest inbound message: post-restart notifications
+ * (and any future proactive send) need a chat id before a message arrives.
+ */
+export function rememberChat(chatId: string): void {
+  try {
+    const home = process.env.DSH_HOME ?? join(homedir(), '.dsh')
+    const dir = join(home, 'lark-patch')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'last-chat.json'), JSON.stringify({ chatId, updatedAt: Date.now() }))
+  } catch (error: unknown) {
+    console.warn(`dsh-lark: could not remember chat: ${error instanceof Error ? error.message : String(error)}`)
+  }
+}
+
 export async function startChannel(
   config: Omit<RuntimeConfig, 'appSecretRef'>,
   bridge: Pick<HarnessConversationService, 'reply' | 'dispose' | 'attachChannel'>,
@@ -87,17 +104,24 @@ export async function startChannel(
       respondToMentionAll: false,
     },
     safety: {
-      chatQueue: { enabled: true },
+      // Card callbacks share the per-chat queue; with it enabled a card click
+      // would queue behind the very turn waiting for that answer (deadlock).
+      // Serialization now lives in HarnessConversationService per conversation.
+      chatQueue: { enabled: false },
       staleMessageWindowMs: 5 * 60_000,
-      dedup: { ttl: 10 * 60_000, maxEntries: 10_000 },
+      // The SDK's default 12 h action dedup would swallow a second click on the
+      // same button; 60 s is enough to absorb the 3 s ack retries.
+      dedup: { ttl: 60_000, maxEntries: 10_000 },
     },
   })
 
   bridge.attachChannel(channel)
 
   const unsubscribers = [
+    channel.on('cardAction', (event) => handleCardAction(event)),
     channel.on('message', async (message: NormalizedMessage) => {
       const replyInThread = message.threadId !== undefined
+      rememberChat(message.chatId)
       // fnosTypingReaction: acknowledge with a Typing emoji before the turn runs.
       let typingReactionId: string | undefined
       try {
