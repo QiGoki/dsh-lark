@@ -43,3 +43,21 @@ npm run build   # 产出 lib/ 与 client/
 
 所以：**别直接 build**，要么用仓库里的 lib（或 release 的 tgz），要么先把 rev4/rev5 的改动回填 src 再 build。
 使用时还需要：profile 的 `cordis.patch.yml` 里配 lark-channel（appId/appSecret/workspace），以及飞书侧权限/回调订阅。
+
+## 更正（2026-12-07 14:03）：lib 已与 src 同步，可直接构建
+
+上面的警告已**失效**：rev4-rev7（图片下载修复、ask_user 卡片、chat 记忆、chatQueue/去重调整）
+已全部回填到 `src/`（新增 `src/questions.ts`），`lib/index.js` 现在就是 `npm run build` 的产物。
+
+他人拉取后可直接：
+
+`
+npm install
+npm run build        # tsdown + tsc 类型检查 + client bundle
+npm pack --ignore-scripts
+# 然后 dsh plugin --profile web add file:./sugarforever-dsh-lark-0.2.6.tgz
+`
+
+构建验证：lib/index.js 35951 字节，功能标记（downloadInboundImage / streamResultToBuffer /
+messageResource / buildQuestionCard / attachQuestionBridge / handleCardAction / rememberChat /
+chatQueue disabled）齐全，import 通过。
