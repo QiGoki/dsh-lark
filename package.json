@@ -31,6 +31,7 @@
     "scripts/mention-only.mjs",
     "skills/lark-group-mention/SKILL.md",
     "docs/per-group-mention.md",
+    "docs/attachments-and-quotes.md",
     "cordis.patch.yml",
     "README.md",
     "docs/architecture.md",
