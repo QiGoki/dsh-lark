@@ -1,3 +1,6 @@
+import { readFileSync, statSync } from 'node:fs'
+import { extname, isAbsolute } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { Domain, LoggerLevel, createLarkChannel } from '@larksuiteoapi/node-sdk'
 import type { LarkChannel, LarkChannelOptions, NormalizedMessage } from '@larksuiteoapi/node-sdk'
 import type { RuntimeConfig } from './config.ts'
@@ -10,9 +13,56 @@ export interface PluginLogger {
   error(message: string): unknown
 }
 
+// fnosImages: Feishu rejects message images above 10 MB, so oversized local
+// files stay as text instead of a failed upload.
+const OUTBOUND_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+const OUTBOUND_IMAGE_PATTERN = /!\[[^\]\n]*\]\(\s*<?([^)\n>]+)>?\s*\)/gu
+const OUTBOUND_IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico', '.tif', '.tiff'])
+
+/**
+ * Split a Harness reply into local absolute image paths and the remaining text.
+ * A path is only lifted when it exists, is a regular file, and carries an image
+ * extension, so ordinary links and remote URLs stay plain markdown.
+ */
+export function extractLocalImageRefs(text: string): { text: string; images: string[] } {
+  if (typeof text !== 'string' || text === '') return { text: '', images: [] }
+  const images: string[] = []
+  const kept: string[] = []
+  let cursor = 0
+  for (const match of text.matchAll(OUTBOUND_IMAGE_PATTERN)) {
+    const candidate = normalizeLocalImagePath(match[1] ?? '')
+    if (candidate === undefined) continue
+    images.push(candidate)
+    kept.push(text.slice(cursor, match.index))
+    cursor = match.index + match[0].length
+  }
+  if (images.length === 0) return { text, images }
+  kept.push(text.slice(cursor))
+  return { text: kept.join('').replace(/\n{3,}/gu, '\n\n').trim(), images }
+}
+
+function normalizeLocalImagePath(raw: string): string | undefined {
+  let candidate = raw.trim()
+  if (candidate.startsWith('file://')) {
+    try {
+      candidate = fileURLToPath(candidate)
+    } catch {
+      return undefined
+    }
+  }
+  if (!isAbsolute(candidate)) return undefined
+  if (!OUTBOUND_IMAGE_EXTENSIONS.has(extname(candidate).toLowerCase())) return undefined
+  try {
+    if (!statSync(candidate).isFile()) return undefined
+  } catch {
+    return undefined
+  }
+  return candidate
+}
+
 export async function startChannel(
   config: Omit<RuntimeConfig, 'appSecretRef'>,
-  bridge: Pick<HarnessConversationService, 'reply' | 'dispose'>,
+  bridge: Pick<HarnessConversationService, 'reply' | 'dispose' | 'attachChannel'>,
   factory: ChannelFactory = createLarkChannel,
   logger: PluginLogger = console,
   terminalLogger?: Pick<PluginLogger, 'error'>,
@@ -43,6 +93,8 @@ export async function startChannel(
     },
   })
 
+  bridge.attachChannel(channel)
+
   const unsubscribers = [
     channel.on('message', async (message: NormalizedMessage) => {
       const replyInThread = message.threadId !== undefined
@@ -54,11 +106,32 @@ export async function startChannel(
         logger.warn(`dsh-lark: typing reaction failed: ${reactionError instanceof Error ? reactionError.message : String(reactionError)}`)
       }
       try {
-        const text = await bridge.reply(message)
-        await channel.send(message.chatId, { markdown: text }, {
-          replyTo: message.messageId,
-          replyInThread,
-        })
+        const reply = await bridge.reply(message)
+        // fnosImages: local images referenced by the reply are uploaded and sent
+        // as Feishu image messages, because post/markdown never renders files.
+        const outbound = extractLocalImageRefs(reply)
+        for (const imagePath of outbound.images) {
+          try {
+            const source = readFileSync(imagePath)
+            if (source.byteLength > OUTBOUND_IMAGE_MAX_BYTES) {
+              logger.warn(`dsh-lark: outbound image exceeds ${OUTBOUND_IMAGE_MAX_BYTES} bytes, left as text: ${imagePath}`)
+              outbound.text = [outbound.text, `![image](${imagePath})`].filter(part => part !== '').join('\n\n')
+              continue
+            }
+            await channel.send(message.chatId, { image: { source } }, {
+              replyTo: message.messageId,
+              replyInThread,
+            })
+          } catch (imageError: unknown) {
+            logger.warn(`dsh-lark: outbound image failed (${imagePath}): ${imageError instanceof Error ? imageError.message : String(imageError)}`)
+          }
+        }
+        if (outbound.text.trim() !== '') {
+          await channel.send(message.chatId, { markdown: outbound.text }, {
+            replyTo: message.messageId,
+            replyInThread,
+          })
+        }
       } catch (error: unknown) {
         logError(`dsh-lark: message handling failed: ${error instanceof Error ? error.message : String(error)}`)
         await channel.send(message.chatId, { text: config.errorMessage }, {

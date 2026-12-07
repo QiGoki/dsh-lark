@@ -11,9 +11,49 @@ interface AgentLike {
   )
   whenIdle(): Promise<void>
   followup(message: ReturnType<typeof createUserMessage>): void
+  /** Agent-scoped context; the attachment store is mounted there. */
+  readonly ctx?: { get(name: string): unknown }
 }
 
 interface AgentHandleLike { agent: AgentLike; dispose(): Promise<void> }
+
+// fnosImages: media types the Harness attachment store accepts, decided from
+// magic bytes because the store rejects a declared type that disagrees with
+// the decoded bytes (IMAGE_TYPE_MISMATCH).
+type SaveableImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+
+function sniffImageMediaType(bytes: Uint8Array): SaveableImageMediaType | undefined {
+  if (bytes.byteLength >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png'
+  if (bytes.byteLength >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+  if (bytes.byteLength >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image/gif'
+  if (
+    bytes.byteLength >= 12 &&
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) return 'image/webp'
+  return undefined
+}
+
+/** Structural view of the Harness attachment service (`ctx.get('attachments')`). */
+export interface AttachmentStoreLike {
+  saveImages(inputs: readonly {
+    data: Uint8Array
+    mediaType: SaveableImageMediaType
+    name?: string
+  }[]): Promise<readonly unknown[]>
+}
+
+/** Structural view of the Lark channel slice used for inbound media downloads. */
+export interface InboundResourceChannel {
+  downloadResource(fileKey: string, type: 'image' | 'file'): Promise<Buffer>
+}
+
+/** One media descriptor the Lark channel attached to an inbound message. */
+export interface InboundResource {
+  type: string
+  fileKey: string
+  fileName?: string
+}
 
 function eventsFrom(session: AgentLike['session'], firstSeq: number): readonly any[] {
   return 'snapshotEvents' in session
@@ -43,6 +83,8 @@ export interface HarnessDependencies {
     list(): WorkspaceLike[]
     resolveByPath(path: string): Promise<WorkspaceLike | undefined>
   }
+  /** Optional attachment store or lazy lookup; absent keeps replies text-only. */
+  attachments?: AttachmentStoreLike | (() => AttachmentStoreLike | undefined)
 }
 
 export interface HarnessBridgeConfig {
@@ -53,12 +95,75 @@ export interface HarnessBridgeConfig {
   model?: string
 }
 
-export interface InboundMessage extends ConversationMessage { content: string }
+export interface InboundMessage extends ConversationMessage {
+  content: string
+  /** Media descriptors the Lark channel extracted from the message. */
+  resources?: readonly InboundResource[]
+}
+
+/**
+ * Resolve the attachment store from the agent's own context first: a
+ * profile-root lookup can be absent because the store may be mounted per agent.
+ */
+function resolveAttachments(
+  deps: HarnessDependencies,
+  agent: AgentLike,
+): AttachmentStoreLike | undefined {
+  const scoped = agent.ctx?.get('attachments') as AttachmentStoreLike | undefined
+  if (scoped !== undefined) return scoped
+  const root = deps.attachments
+  return typeof root === 'function' ? root() : root
+}
 
 export class HarnessConversationService {
   private readonly handles = new Map<string, Promise<AgentHandleLike>>()
+  /** Set once the Lark channel exists; without it replies stay text-only. */
+  private channel?: InboundResourceChannel
 
   constructor(private readonly deps: HarnessDependencies, private readonly config: HarnessBridgeConfig) {}
+
+  attachChannel(channel: InboundResourceChannel): void {
+    this.channel = channel
+  }
+
+  /**
+   * Build prompt content for one inbound message: its text plus one image block
+   * per Feishu image resource, stored through the Harness attachment service so
+   * the bytes land in the same `$DSH_HOME/attachments` store as web-dropped
+   * images. Any failure downgrades to the text placeholder the channel made.
+   */
+  private async buildPromptContent(message: InboundMessage, agent: AgentLike): Promise<readonly unknown[]> {
+    const fallback = [{ type: 'text', text: message.content }]
+    const attachments = resolveAttachments(this.deps, agent)
+    const channel = this.channel
+    if (attachments === undefined || channel === undefined || message.resources === undefined) return fallback
+    const imageResources = message.resources.filter(resource => resource.type === 'image' && typeof resource.fileKey === 'string')
+    if (imageResources.length === 0) return fallback
+    let text = message.content
+    const parts: unknown[] = []
+    for (const resource of imageResources) {
+      try {
+        const bytes = await channel.downloadResource(resource.fileKey, 'image')
+        const mediaType = sniffImageMediaType(bytes)
+        if (mediaType === undefined) {
+          console.warn(`dsh-lark: unsupported inbound image bytes (${resource.fileKey}); keeping placeholder text`)
+          continue
+        }
+        const refs = await attachments.saveImages([{
+          data: bytes,
+          mediaType,
+          ...(resource.fileName !== undefined && resource.fileName !== '' ? { name: resource.fileName } : {}),
+        }])
+        for (const ref of refs) parts.push({ type: 'image', attachment: ref })
+        text = text.split(`![image](${resource.fileKey})`).join('')
+      } catch (error: unknown) {
+        console.warn(`dsh-lark: inbound image failed (${resource.fileKey}): ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    if (parts.length === 0) return fallback
+    const cleaned = text.replace(/[ \t]+\n/gu, '\n').trim()
+    return cleaned === '' ? parts : [{ type: 'text', text: cleaned }, ...parts]
+  }
 
   async reply(message: InboundMessage): Promise<string> {
     const key = conversationKey(message)
@@ -67,7 +172,7 @@ export class HarnessConversationService {
     await agent.whenIdle()
     const firstSeq = agent.session.seq
     agent.followup(createUserMessage({
-      content: [{ type: 'text', text: message.content }],
+      content: await this.buildPromptContent(message, agent),
       source: { kind: 'user' },
     }))
     await agent.whenIdle()

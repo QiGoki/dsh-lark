@@ -18,6 +18,9 @@ import { createSettingsApi } from './settings-api.ts'
 import { APPLY_PATH, STATUS_PATH, handleApplyRequest, handleStatusRequest } from './web.ts'
 
 export const name = 'lark-channel'
+// fnosImages: `attachments` is deliberately NOT injected — the store may only be
+// mounted on an agent's own context, and injecting it would block this plugin's
+// mount. It is resolved lazily per message instead (see harness.ts).
 export const inject = [
   'agents', 'sessions', 'sessionPersistence', 'agentDefaultModel', 'agentPresets', 'workspaceRegistry',
   'settings', 'credentials', 'webServer',
@@ -61,6 +64,10 @@ export async function apply(ctx: Context, rawConfig: PluginConfig): Promise<void
         selection: () => defaultModel.currentSelection(),
         agentPresets,
         workspaceRegistry,
+        // fnosImages: lazy lookup — an absent service only downgrades replies to text.
+        attachments: () => (ctx as { get(name: string): unknown }).get('attachments') as
+          | import('./harness.ts').AttachmentStoreLike
+          | undefined,
       }, config)
       return startChannel(config, bridge, createLarkChannel, ctx.logger, console)
     },
