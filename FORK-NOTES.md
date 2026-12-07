@@ -28,3 +28,18 @@
 npm install
 npm run build   # 产出 lib/ 与 client/
 ```
+
+## fnos: 2026-12-07 手工补丁（lib 领先于 src，重要）
+
+本仓库当前 lib/index.js 是**手工补丁产物**（rev5），src/ 只回填到 rev3。直接使用编译产物没问题；
+但如果你执行 `npm install && npm run build`，tsdown 会用落后的 src 重新生成 lib，**会丢掉下面两项**：
+
+| 能力 | lib 里有 | src 里有 |
+|---|---|---|
+| 入站飞书图片 → Harness attachment（messageResource.get） | ✅ | ✅ |
+| 出站回复里的本地图片 → 飞书 image 消息 | ✅ | ✅ |
+| ask_user_question → 交互卡片（抢 user-questions/request waterfall、cardAction 回调、关 chatQueue） | ✅ | ❌ 未回填 |
+| 记录最近 chat_id 供重启后主动通知 | ✅ | ❌ 未回填 |
+
+所以：**别直接 build**，要么用仓库里的 lib（或 release 的 tgz），要么先把 rev4/rev5 的改动回填 src 再 build。
+使用时还需要：profile 的 `cordis.patch.yml` 里配 lark-channel（appId/appSecret/workspace），以及飞书侧权限/回调订阅。
