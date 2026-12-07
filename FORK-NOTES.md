@@ -68,3 +68,5 @@ npm pack --ignore-scripts
 构建验证：lib/index.js 35951 字节，功能标记（downloadInboundImage / streamResultToBuffer /
 messageResource / buildQuestionCard / attachQuestionBridge / handleCardAction / rememberChat /
 chatQueue disabled）齐全，import 通过。
+> **功能新增（2026-12-07 16:10）**：文件附件与引用消息。src/harness.ts 新增 `materializeResources`（文件走 `attachments.saveFile` + `fileHostPath`，文本里给出本地路径）与 `fetchQuotedContext`（按 `parent_id` 回读被引用消息的文本/图片/文件）。文档：`docs/attachments-and-quotes.md`。
+

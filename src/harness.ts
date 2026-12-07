@@ -36,6 +36,13 @@ function sniffImageMediaType(bytes: Uint8Array): SaveableImageMediaType | undefi
   return undefined
 }
 
+/** Structural view of a stored non-image attachment. */
+export interface FileAttachmentRefLike {
+  attachmentId: string
+  name: string
+  bytes: number
+}
+
 /** Structural view of the Harness attachment service (`ctx.get('attachments')`). */
 export interface AttachmentStoreLike {
   saveImages(inputs: readonly {
@@ -43,6 +50,10 @@ export interface AttachmentStoreLike {
     mediaType: SaveableImageMediaType
     name?: string
   }[]): Promise<readonly unknown[]>
+  /** Store a non-image attachment in the same content-addressed store. */
+  saveFile?(input: { data: Uint8Array; name?: string }): Promise<FileAttachmentRefLike>
+  /** Local path of a stored attachment, so the agent can open it with its tools. */
+  fileHostPath?(ref: FileAttachmentRefLike): string | undefined
 }
 
 /** Structural view of the Lark channel slice used for inbound media downloads. */
@@ -85,17 +96,18 @@ async function downloadInboundImage(
   channel: InboundResourceChannel,
   messageId: string | undefined,
   fileKey: string,
+  type: 'image' | 'file' = 'image',
 ): Promise<Buffer> {
   const raw = channel.rawClient as { im?: { v1?: { messageResource?: { get?: unknown } } } } | undefined
   const messageResource = raw?.im?.v1?.messageResource
   if (messageId !== undefined && messageResource !== undefined && typeof messageResource.get === 'function') {
     const result = await (messageResource.get as (payload: unknown) => Promise<unknown>)({
       path: { message_id: messageId, file_key: fileKey },
-      params: { type: 'image' },
+      params: { type },
     })
     return await streamResultToBuffer(result)
   }
-  return await channel.downloadResource(fileKey, 'image')
+  return await channel.downloadResource(fileKey, type)
 }
 
 /** Structural view of the channel slice used to place and rewrite question cards. */
@@ -177,6 +189,78 @@ function resolveAttachments(
   return typeof root === 'function' ? root() : root
 }
 
+/** Structural view of the quoted-message lookup the plugin performs. */
+interface QuotedContent {
+  text: string
+  resources: InboundResource[]
+}
+
+function parseLarkContent(raw: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (parsed !== null && typeof parsed === 'object') return parsed as Record<string, unknown>
+  } catch { /* not JSON (older plain messages) */ }
+  return { text: raw }
+}
+
+/** Flatten a Feishu post body (nested tag arrays) into plain text. */
+function postTextOf(node: unknown): string {
+  if (Array.isArray(node)) return node.map(item => postTextOf(item)).filter(Boolean).join('')
+  if (node === null || typeof node !== 'object') return ''
+  const record = node as Record<string, unknown>
+  if (typeof record.text === 'string') return record.text
+  return postTextOf(record.content)
+}
+
+function textOfLarkContent(msgType: string | undefined, parsed: Record<string, unknown>): string {
+  if (msgType === 'text') return typeof parsed.text === 'string' ? parsed.text : ''
+  if (msgType === 'post') {
+    const post = parsed as { title?: unknown; content?: unknown }
+    const title = typeof post.title === 'string' ? post.title : ''
+    return [title, postTextOf(post.content)].filter(part => part !== '').join('\n')
+  }
+  return ''
+}
+
+/**
+ * Fetch the message a user quoted/replied to: the event only carries `parent_id`,
+ * so the original body is read back through `im.v1.message.get`. Returns its text
+ * plus any image/file resources so they can be materialised like the current one.
+ */
+async function fetchQuotedContext(
+  channel: InboundResourceChannel,
+  messageId: string,
+): Promise<QuotedContent | undefined> {
+  try {
+    const raw = channel.rawClient as { im?: { v1?: { message?: { get?: unknown } } } } | undefined
+    const getMessage = raw?.im?.v1?.message?.get
+    if (typeof getMessage !== 'function') return undefined
+    const response = await (getMessage as (payload: unknown) => Promise<unknown>)({ path: { message_id: messageId } })
+    const data = (response as { data?: unknown } | undefined)?.data
+    const first = Array.isArray((data as { items?: unknown[] } | undefined)?.items)
+      ? ((data as { items: unknown[] }).items[0])
+      : data
+    const item = first as { msg_type?: string; body?: { content?: string } } | undefined
+    if (item === undefined || item === null) return undefined
+    const parsed = parseLarkContent(item.body?.content ?? '')
+    const resources: InboundResource[] = []
+    if (item.msg_type === 'image' && typeof parsed.image_key === 'string') {
+      resources.push({ type: 'image', fileKey: parsed.image_key })
+    }
+    if (item.msg_type === 'file' && typeof parsed.file_key === 'string') {
+      resources.push({
+        type: 'file',
+        fileKey: parsed.file_key,
+        ...(typeof parsed.file_name === 'string' ? { fileName: parsed.file_name } : {}),
+      })
+    }
+    return { text: textOfLarkContent(item.msg_type, parsed), resources }
+  } catch (error: unknown) {
+    console.warn(`dsh-lark: quoted message fetch failed (${messageId}): ${error instanceof Error ? error.message : String(error)}`)
+    return undefined
+  }
+}
+
 /** The ctx slice the question bridge needs. */
 function questionTargetOf(candidate: unknown): QuestionTarget | undefined {
   const ctx = candidate as { on?: unknown } | undefined
@@ -205,41 +289,94 @@ export class HarnessConversationService {
   }
 
   /**
-   * Build prompt content for one inbound message: its text plus one image block
-   * per Feishu image resource, stored through the Harness attachment service so
-   * the bytes land in the same `$DSH_HOME/attachments` store as web-dropped
-   * images. Any failure downgrades to the text placeholder the channel made.
+   * Materialise one message's media into prompt parts: images become image blocks
+   * (via the Harness attachment store, same place as web-dropped images), files
+   * are stored through the same store and announced by their local path so the
+   * agent can open them with its file/office tools.
+   */
+  private async materializeResources(
+    attachments: AttachmentStoreLike,
+    channel: InboundResourceChannel,
+    messageId: string | undefined,
+    resources: readonly InboundResource[] | undefined,
+  ): Promise<{ parts: unknown[]; notes: string[]; consumed: string[] }> {
+    const parts: unknown[] = []
+    const notes: string[] = []
+    const consumed: string[] = []
+    for (const resource of resources ?? []) {
+      if (typeof resource.fileKey !== 'string') continue
+      try {
+        if (resource.type === 'image') {
+          const bytes = await downloadInboundImage(channel, messageId, resource.fileKey)
+          const mediaType = sniffImageMediaType(bytes)
+          if (mediaType === undefined) {
+            console.warn(`dsh-lark: unsupported inbound image bytes (${resource.fileKey}); keeping placeholder text`)
+            continue
+          }
+          const refs = await attachments.saveImages([{
+            data: bytes,
+            mediaType,
+            ...(resource.fileName !== undefined && resource.fileName !== '' ? { name: resource.fileName } : {}),
+          }])
+          for (const ref of refs) parts.push({ type: 'image', attachment: ref })
+          consumed.push(resource.fileKey)
+        } else if (resource.type === 'file') {
+          if (attachments.saveFile === undefined) {
+            console.warn('dsh-lark: attachment store has no saveFile; inbound file left as placeholder')
+            continue
+          }
+          const bytes = await downloadInboundImage(channel, messageId, resource.fileKey, 'file')
+          const ref = await attachments.saveFile({
+            data: bytes,
+            ...(resource.fileName !== undefined && resource.fileName !== '' ? { name: resource.fileName } : {}),
+          })
+          const hostPath = attachments.fileHostPath?.(ref)
+          notes.push(`[附件] ${ref.name}（${ref.bytes} 字节）${hostPath !== undefined ? `已保存到 ${hostPath}` : `已入库（attachmentId=${ref.attachmentId}）`}，可用文件/office 工具读取`)
+          consumed.push(resource.fileKey)
+        }
+      } catch (error: unknown) {
+        console.warn(`dsh-lark: inbound ${resource.type} failed (${resource.fileKey}): ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    return { parts, notes, consumed }
+  }
+
+  /**
+   * Build prompt content for one inbound message: its text, the quoted message it
+   * replies to (the event only carries parent_id), plus image blocks and stored
+   * file attachments. Any failure downgrades to the channel's text placeholder.
    */
   private async buildPromptContent(message: InboundMessage, agent: AgentLike): Promise<unknown[]> {
     const fallback = [{ type: 'text', text: message.content }]
     const attachments = resolveAttachments(this.deps, agent)
     const channel = this.channel
-    if (attachments === undefined || channel === undefined || message.resources === undefined) return fallback
-    const imageResources = message.resources.filter(resource => resource.type === 'image' && typeof resource.fileKey === 'string')
-    if (imageResources.length === 0) return fallback
+    if (attachments === undefined || channel === undefined) return fallback
+
     let text = message.content
     const parts: unknown[] = []
-    for (const resource of imageResources) {
-      try {
-        const bytes = await downloadInboundImage(channel, message.messageId, resource.fileKey)
-        const mediaType = sniffImageMediaType(bytes)
-        if (mediaType === undefined) {
-          console.warn(`dsh-lark: unsupported inbound image bytes (${resource.fileKey}); keeping placeholder text`)
-          continue
-        }
-        const refs = await attachments.saveImages([{
-          data: bytes,
-          mediaType,
-          ...(resource.fileName !== undefined && resource.fileName !== '' ? { name: resource.fileName } : {}),
-        }])
-        for (const ref of refs) parts.push({ type: 'image', attachment: ref })
-        text = text.split(`![image](${resource.fileKey})`).join('')
-      } catch (error: unknown) {
-        console.warn(`dsh-lark: inbound image failed (${resource.fileKey}): ${error instanceof Error ? error.message : String(error)}`)
+    const notes: string[] = []
+
+    const own = await this.materializeResources(attachments, channel, message.messageId, message.resources)
+    parts.push(...own.parts)
+    notes.push(...own.notes)
+    for (const key of own.consumed) text = text.split(`![image](${key})`).join('')
+
+    if (message.replyToMessageId !== undefined) {
+      const quoted = await fetchQuotedContext(channel, message.replyToMessageId)
+      if (quoted !== undefined) {
+        if (quoted.text !== '') text = `[引用消息] ${quoted.text}\n${text}`
+        const fromQuoted = await this.materializeResources(attachments, channel, message.replyToMessageId, quoted.resources)
+        parts.push(...fromQuoted.parts)
+        notes.push(...fromQuoted.notes)
       }
     }
-    if (parts.length === 0) return fallback
+
+    // Drop the SDK's placeholders for media that was materialised or replaced by a note.
+    text = text.replace(/<file key="[^"]*"(?: name="[^"]*")?\/>/gu, '').trim()
+    if (notes.length > 0) text = [text, ...notes].filter(line => line !== '').join('\n')
     const cleaned = text.replace(/[ \t]+\n/gu, '\n').trim()
+
+    if (parts.length === 0) return cleaned === '' ? fallback : [{ type: 'text', text: cleaned }]
     return cleaned === '' ? parts : [{ type: 'text', text: cleaned }, ...parts]
   }
 

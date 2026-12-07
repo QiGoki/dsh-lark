@@ -12,6 +12,7 @@
 - 可以通过白名单限制群聊和单聊用户。
 - 可以沿用 Harness 默认模型，也可以为飞书渠道指定模型。
 - 可选：**按群「必须 @ 才回复」**——同一个机器人，指定群只回应 @，其它群/私聊照旧（改数据文件即生效，无需重启）。见 [docs/per-group-mention.md](docs/per-group-mention.md) 与技能 [skills/lark-group-mention](skills/lark-group-mention/SKILL.md)。
+- 支持**文件附件**（下载后进入 attachment store，并给出本地路径供 agent 读取）和**引用消息**（按 `parent_id` 回读原文与图片/文件），见 [docs/attachments-and-quotes.md](docs/attachments-and-quotes.md)。
 
 ## 按群「必须 @ 才回复」（fnos 分支新增）
 
